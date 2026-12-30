@@ -1856,12 +1856,185 @@ def extract_narrative(root: ET.Element) -> str:
     return clean_value(txt)
 
 # ---------------- Model builder ----------------
+# ---------------- ICH E2B(R2) adapter ----------------
+# R2 is read into the SAME normalized model as R3. All comparison tables,
+# MedDRA/listedness logic and existing R3 extraction remain unchanged.
+def _r2_text(node, name: str) -> str:
+    if node is None:
+        return ""
+    child = node.find(name)
+    return "" if child is None else " ".join(child.itertext()).strip()
+
+def _r2_first(node, *names: str) -> str:
+    for name in names:
+        val = _r2_text(node, name)
+        if val:
+            return val
+    return ""
+
+def _r2_bool(value: str) -> bool:
+    return str(value).strip().lower() in {"1", "true", "yes"}
+
+def _r2_date(value: str) -> str:
+    return format_date(value)
+
+def _r2_list(node, path: str):
+    return node.findall(path) if node is not None else []
+
+def _r2_code(value: str, mapping: Dict[str, str]) -> str:
+    return mapping.get(str(value).strip(), str(value).strip()) if value else ""
+
+def extract_r2_model(xml_bytes: bytes, meddra_map: Optional[Dict[str, Dict[str, str]]] = None) -> Dict[str, Any]:
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception as exc:
+        return {"_error": f"E2B(R2) XML parse error: {exc}"}
+    # Namespace-tolerant R2: the standard DTD uses unqualified element names.
+    for el in root.iter():
+        if isinstance(el.tag, str) and '}' in el.tag:
+            el.tag = el.tag.split('}', 1)[1]
+    report = root if root.tag.lower() == 'safetyreport' else root.find('.//safetyreport')
+    if report is None:
+        return {"_error": "No E2B(R2) safetyreport element found."}
+    header = root.find('.//ichicsrmessageheader')
+    m: Dict[str, Any] = {
+        'Sender ID': _r2_first(report, 'senderorganization', 'senderid') or _r2_first(header, 'messagesenderidentifier'),
+        'WWID': _r2_first(report, 'safetyreportid'),
+        'First Sender Type': _r2_code(_r2_first(report, 'firstsender'), {'1':'Regulator','2':'Other'}),
+        'TD_raw': _r2_first(report, 'transmissiondate') or _r2_first(header, 'messagedate'),
+        'FRD_raw': _r2_first(report, 'receivedate'),
+        'LRD_raw': _r2_first(report, 'receiptdate'),
+        'Reporters': [], 'Patient': {}, 'MedicalHistory': [], 'LabDetails': [],
+        'DrugHistory': [], 'DeathDetails': [], 'Products': [], 'Events': [],
+        'Causality': [], 'Amendment/Nullification': {}, 'Narrative': '',
+    }
+    for prefix in ('TD','FRD','LRD'):
+        m[prefix] = _r2_date(m[prefix + '_raw'])
+    for reporter in _r2_list(report, 'primarysource'):
+        m['Reporters'].append({
+            'Reporter IDs':'',
+            'Reporter Qualification':_r2_code(_r2_text(reporter,'qualification'), REPORTER_MAP),
+            'Reporter Title':_r2_text(reporter,'reportertitle'),
+            'Reporter Given Name(s)':_r2_text(reporter,'reportergivename'),
+            'Reporter Family Name':_r2_text(reporter,'reporterfamilyname'),
+            'Reporter Organization':_r2_text(reporter,'reporterorganization'),
+            'Reporter Street':_r2_text(reporter,'reporterstreet'),
+            'Reporter City/Town':_r2_text(reporter,'reportercity'),
+            'Reporter State/Province':_r2_text(reporter,'reporterstate'),
+            'Reporter Postal Code':_r2_text(reporter,'reporterpostcode'),
+            'Reporter Country':_r2_text(reporter,'reportercountry'),
+            'Reporter Phone(s)':_r2_text(reporter,'reportertelephone'),
+            'Reporter Email(s)':_r2_text(reporter,'reporteremail'),
+            'Reporter Fax(es)':_r2_text(reporter,'reporterfax'),
+        })
+    patient = report.find('patient')
+    if patient is not None:
+        age = _r2_text(patient,'patientonsetage')
+        age_unit = _r2_code(_r2_text(patient,'patientonsetageunit'), {'800':'decade','801':'year','802':'month','803':'week','804':'day','805':'hour'})
+        m['Patient'] = {
+            'Initials':_r2_text(patient,'patientinitial'),
+            'DOB':_r2_date(_r2_text(patient,'patientbirthdate')),
+            'Age':(age + ' ' + age_unit).strip(),
+            'Age Group':_r2_code(_r2_text(patient,'patientagegroup'), {'1':'Neonate','2':'Infant','3':'Child','4':'Adolescent','5':'Adult','6':'Elderly'}),
+            'Height':_r2_text(patient,'patientheight'),
+            'Weight':_r2_text(patient,'patientweight'),
+            'Gender':map_gender(_r2_text(patient,'patientsex')),
+            'Patient Record Number':_r2_text(patient,'patientmedicalrecordnumb'),
+            'DOD':_r2_date(_r2_text(patient,'patientdeathdate')),
+        }
+        cause = [_r2_first(c,'patientdeathcausemeddraversion','patientdeathcause') for c in _r2_list(patient,'patientdeath/patientdeathcause')]
+        cause = [x for x in cause if x]
+        autopsy = _r2_code(_r2_text(patient,'patientautopsyyesno'), {'1':'Yes','2':'No'})
+        if cause or autopsy:
+            m['DeathDetails'] = [{'Reported Cause of Death':x,'Autopsy':autopsy if i==0 else '', '_key':f'death_{i+1}'} for i,x in enumerate(cause or [''])]
+        for i, hist in enumerate(_r2_list(patient,'medicalhistoryepisode'),1):
+            term = _r2_first(hist,'patientepisodename','patientepisodenamemeddraversion')
+            m['MedicalHistory'].append({'LLT Code':'','LLT Term':term,'Status':'',
+                'Status (Continue)':_r2_text(hist,'patientepisodecontinue'),
+                'Comment':_r2_text(hist,'patientmedicalhistorytext'),
+                'Start Date':_r2_date(_r2_text(hist,'patientepisodestartdate')),
+                'End Date':_r2_date(_r2_text(hist,'patientepisodeenddate')),
+                '_key':f'{normalize_text(term)}::{i}'})
+        for i, hist in enumerate(_r2_list(patient,'patientpastdrugtherapy'),1):
+            name = _r2_text(hist,'patientdrugname')
+            m['DrugHistory'].append({'Drug':name,'Indication':_r2_text(hist,'patientdrugindication'),
+                'Reaction':_r2_text(hist,'patientdrugreaction'),
+                'Start Date':_r2_date(_r2_text(hist,'patientdrugstartdate')),
+                'End Date':_r2_date(_r2_text(hist,'patientdrugenddate')),
+                '_key':f'{normalize_text(name)}::{i}'})
+        for i, lab in enumerate(_r2_list(patient,'test'),1):
+            term = _r2_first(lab,'testname','testnameversion')
+            m['LabDetails'].append({'LLT Code':'','LLT Term':term,
+                'Result':_r2_first(lab,'testresult','testresulttext'),
+                'Result Date':_r2_date(_r2_text(lab,'testdate')),
+                '_key':f'{normalize_text(term)}::{i}'})
+        seriousness_flags = {'seriousnessdeath':'Death','seriousnesslifethreatening':'LT',
+            'seriousnesshospitalization':'Hospital','seriousnessdisabling':'Disability',
+            'seriousnesscongenitalanomali':'Congenital','seriousnessother':'IME'}
+        flags = [label for tag,label in seriousness_flags.items() if _r2_bool(_r2_text(report,tag))]
+        outcome_map = {'1':'Recovered/Resolved','2':'Recovering/Resolving',
+            '3':'Not recovered/Ongoing','4':'Recovered with sequelae','5':'Fatal','6':'Unknown'}
+        for i, event in enumerate(_r2_list(patient,'reaction'),1):
+            pt = _r2_text(event,'reactionmeddrapt')
+            rrt = _r2_text(event,'primarysourcereaction')
+            m['Events'].append({'Event Term':pt or rrt,'PT':pt,'RRT':rrt,
+                'Country':_r2_text(event,'reactionoccurcountry'),
+                'Translation Term':'','Highlighted by Reporter':'',
+                'Medically Confirmed':_r2_code(_r2_text(event,'reactionmedicallyconfirmed'),{'1':'Yes','2':'No'}),
+                'Seriousness':', '.join(flags) if flags else ('Non-serious' if _r2_text(report,'serious') == '2' else ''),
+                'Outcome':_r2_code(_r2_text(event,'reactionoutcome'),outcome_map),
+                'Event Start (raw)':_r2_text(event,'reactionstartdate'),
+                'Event Start':_r2_date(_r2_text(event,'reactionstartdate')),
+                'Event End (raw)':_r2_text(event,'reactionenddate'),
+                'Event End':_r2_date(_r2_text(event,'reactionenddate')),
+                '_key':f'{normalize_text(pt or rrt)}::{i}'})
+        type_map={'1':'Suspect','2':'Concomitant','3':'Interacting'}
+        action_map={'1':'Drug withdrawn','2':'Dose reduced','3':'Dose increased','4':'Dose not changed',
+            '5':'Unknown','6':'Not applicable'}
+        for i, drug in enumerate(_r2_list(patient,'drug'),1):
+            name = _r2_text(drug,'medicinalproduct')
+            pid = f'r2-drug-{i}'
+            m['Products'].append({'Drug':name,'Drug Name':name,
+                'Ingredient':'; '.join(filter(None,[_r2_text(x,'activesubstancename') for x in _r2_list(drug,'activesubstance')])),
+                'Type':_r2_code(_r2_text(drug,'drugcharacterization'),type_map),
+                'Dosage Text':_r2_text(drug,'drugdosagetext'),
+                'Dose Value':_r2_text(drug,'drugstructuredosagenumb'),
+                'Dose Unit':_r2_text(drug,'drugstructuredosageunit'),
+                'Start Date':_r2_date(_r2_text(drug,'drugstartdate')),
+                'Stop Date':_r2_date(_r2_text(drug,'drugenddate')),
+                'Route':_r2_text(drug,'drugadministrationroute'),
+                'Formulation':_r2_text(drug,'drugdosageform'),
+                'Lot No':_r2_text(drug,'drugbatchnumb'),
+                'MAH':_r2_text(drug,'drugauthorizationholder'),
+                'Action Taken':_r2_code(_r2_text(drug,'actiondrug'),action_map),
+                'Drug Obtain Country':_r2_text(drug,'drugobtainedcountry'),
+                'Indication':_r2_text(drug,'drugindication'),
+                '_gid':f'pid::{pid}','_pid':pid})
+            for assessment in _r2_list(drug,'drugreactionrelatedness'):
+                m['Causality'].append({'Drug':name,
+                    'Reaction':_r2_text(assessment,'reactionmeddrapt'),
+                    'Assessor':_r2_text(assessment,'drugassessmentsource'),
+                    'Method':_r2_text(assessment,'drugassessmentmethod'),
+                    'Assessment':_r2_text(assessment,'drugresult'),
+                    '_key':f'{pid}::{len(m["Causality"])+1}'})
+        m['Narrative'] = _r2_first(patient,'summary/narrativeincludeclinical','summary/narrative')
+    m['Amendment/Nullification'] = {
+        'Nullification/Amendment Code':_r2_text(report,'reportnullification'),
+        'Nullification/Amendment Reason':_r2_text(report,'nullificationreason'),
+    }
+    return m
+
 def extract_model(xml_bytes: bytes, meddra_map: Optional[Dict[str, Dict[str, str]]] = None) -> Dict[str, Any]:
     try:
         root = ET.fromstring(xml_bytes)
     except Exception as e:
         return {"_error": f"XML parse error: {e}"}
 
+    # Dispatch R2 only; the established R3 path below is untouched.
+    if local_name(root.tag).lower() in {'ichicsr', 'safetyreport'} or any(
+        local_name(child.tag).lower() == 'safetyreport' for child in root
+    ):
+        return extract_r2_model(xml_bytes, meddra_map=meddra_map)
     model: Dict[str, Any] = {}
     model["Sender ID"] = extract_sender_id(root)
     model["WWID"] = extract_wwid(root)
