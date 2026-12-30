@@ -1884,6 +1884,21 @@ def _r2_list(node, path: str):
 def _r2_code(value: str, mapping: Dict[str, str]) -> str:
     return mapping.get(str(value).strip(), str(value).strip()) if value else ""
 
+def _r2_meddra_term(value: str, meddra_map, prefer_pt: bool = False) -> str:
+    raw = str(value or '').strip()
+    if not raw or not raw.isdigit() or not meddra_map:
+        return raw
+    rec = meddra_map.get(raw)
+    if rec:
+        for field in (('PT Term', 'LLT Term') if prefer_pt else ('LLT Term', 'PT Term')):
+            if str(rec.get(field) or '').strip():
+                return str(rec[field]).strip()
+    if prefer_pt:
+        for rec in meddra_map.values():
+            if str(rec.get('PT Code') or '').strip() == raw and rec.get('PT Term'):
+                return str(rec['PT Term']).strip()
+    return raw  # Unknown codes remain visible, never guessed.
+
 def extract_r2_model(xml_bytes: bytes, meddra_map: Optional[Dict[str, Dict[str, str]]] = None) -> Dict[str, Any]:
     try:
         root = ET.fromstring(xml_bytes)
@@ -1948,7 +1963,7 @@ def extract_r2_model(xml_bytes: bytes, meddra_map: Optional[Dict[str, Dict[str, 
         if cause or autopsy:
             m['DeathDetails'] = [{'Reported Cause of Death':x,'Autopsy':autopsy if i==0 else '', '_key':f'death_{i+1}'} for i,x in enumerate(cause or [''])]
         for i, hist in enumerate(_r2_list(patient,'medicalhistoryepisode'),1):
-            term = _r2_first(hist,'patientepisodename','patientepisodenamemeddraversion')
+            term = _r2_meddra_term(_r2_first(hist,'patientepisodename','patientepisodenamemeddraversion'), meddra_map)
             m['MedicalHistory'].append({'LLT Code':'','LLT Term':term,'Status':'',
                 'Status (Continue)':_r2_text(hist,'patientepisodecontinue'),
                 'Comment':_r2_text(hist,'patientmedicalhistorytext'),
@@ -1957,13 +1972,13 @@ def extract_r2_model(xml_bytes: bytes, meddra_map: Optional[Dict[str, Dict[str, 
                 '_key':f'{normalize_text(term)}::{i}'})
         for i, hist in enumerate(_r2_list(patient,'patientpastdrugtherapy'),1):
             name = _r2_text(hist,'patientdrugname')
-            m['DrugHistory'].append({'Drug':name,'Indication':_r2_text(hist,'patientdrugindication'),
-                'Reaction':_r2_text(hist,'patientdrugreaction'),
+            m['DrugHistory'].append({'Drug':name,'Indication':_r2_meddra_term(_r2_text(hist,'patientdrugindication'), meddra_map),
+                'Reaction':_r2_meddra_term(_r2_text(hist,'patientdrugreaction'), meddra_map),
                 'Start Date':_r2_date(_r2_text(hist,'patientdrugstartdate')),
                 'End Date':_r2_date(_r2_text(hist,'patientdrugenddate')),
                 '_key':f'{normalize_text(name)}::{i}'})
         for i, lab in enumerate(_r2_list(patient,'test'),1):
-            term = _r2_first(lab,'testname','testnameversion')
+            term = _r2_meddra_term(_r2_first(lab,'testname','testnameversion'), meddra_map)
             m['LabDetails'].append({'LLT Code':'','LLT Term':term,
                 'Result':_r2_first(lab,'testresult','testresulttext'),
                 'Result Date':_r2_date(_r2_text(lab,'testdate')),
@@ -1975,7 +1990,7 @@ def extract_r2_model(xml_bytes: bytes, meddra_map: Optional[Dict[str, Dict[str, 
         outcome_map = {'1':'Recovered/Resolved','2':'Recovering/Resolving',
             '3':'Not recovered/Ongoing','4':'Recovered with sequelae','5':'Fatal','6':'Unknown'}
         for i, event in enumerate(_r2_list(patient,'reaction'),1):
-            pt = _r2_text(event,'reactionmeddrapt')
+            pt = _r2_meddra_term(_r2_text(event,'reactionmeddrapt'), meddra_map, prefer_pt=True)
             rrt = _r2_text(event,'primarysourcereaction')
             m['Events'].append({'Event Term':pt or rrt,'PT':pt,'RRT':rrt,
                 'Country':_r2_text(event,'reactionoccurcountry'),
@@ -2008,11 +2023,11 @@ def extract_r2_model(xml_bytes: bytes, meddra_map: Optional[Dict[str, Dict[str, 
                 'MAH':_r2_text(drug,'drugauthorizationholder'),
                 'Action Taken':_r2_code(_r2_text(drug,'actiondrug'),action_map),
                 'Drug Obtain Country':_r2_text(drug,'drugobtainedcountry'),
-                'Indication':_r2_text(drug,'drugindication'),
+                'Indication':_r2_meddra_term(_r2_text(drug,'drugindication'), meddra_map),
                 '_gid':f'pid::{pid}','_pid':pid})
             for assessment in _r2_list(drug,'drugreactionrelatedness'):
                 m['Causality'].append({'Drug':name,
-                    'Reaction':_r2_text(assessment,'reactionmeddrapt'),
+                    'Reaction':_r2_meddra_term(_r2_text(assessment,'reactionmeddrapt'), meddra_map, prefer_pt=True),
                     'Assessor':_r2_text(assessment,'drugassessmentsource'),
                     'Method':_r2_text(assessment,'drugassessmentmethod'),
                     'Assessment':_r2_text(assessment,'drugresult'),
